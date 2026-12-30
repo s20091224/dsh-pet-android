@@ -187,3 +187,527 @@ class PetService : Service() {
         )
         val stopIcon = Icon.createWithResource(this, R.drawable.ic_launcher)
         return Notification.Builder(this, CHANNEL_ID)
+            .setContentTitle(getString(R.string.notif_title))
+            .setContentText(getString(R.string.notif_text))
+            .setSmallIcon(R.drawable.ic_launcher)
+            .setContentIntent(open)
+            .setOngoing(true)
+            .addAction(Notification.Action.Builder(stopIcon, getString(R.string.notif_stop), stop).build())
+            .build()
+    }
+
+    private fun goForeground() {
+        val n = buildNotification()
+        if (Build.VERSION.SDK_INT >= 34) {
+            startForeground(NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        } else {
+            startForeground(NOTIF_ID, n)
+        }
+    }
+
+    // ------------------------------------------------------------ 悬浮窗
+
+    private fun spawnAll(sizeDp: Int) {
+        val w = wm
+        if (w == null) {
+            Diag.record(this, "spawnAll: WindowManager 为空")
+            return
+        }
+        val can = Settings.canDrawOverlays(this)
+        Diag.record(this, "spawnAll: 悬浮窗权限=$can sizeDp=$sizeDp")
+        if (!can) {
+            Prefs.setRunning(this, false)
+            return
+        }
+
+        val conf = try {
+            PetConfig.load(this)
+        } catch (t: Throwable) {
+            Diag.record(this, "spawnAll: 配置加载失败（pet-config.json）", t)
+            return
+        }
+
+        val dm = resources.displayMetrics
+        // 直接以 pet-config.json 裡的角色數量為準（Keroro 小隊 5 隻全員登場，最多 5 隻）
+        val count = conf.pets.size.coerceIn(1, 5)
+        Diag.record(
+            this,
+            "spawnAll: 屏幕 ${dm.widthPixels}x${dm.heightPixels} density=${dm.density} 配置宠物数=${conf.pets.size} 要放=$count",
+        )
+        cfg = conf
+        lastInteractMs = SystemClock.uptimeMillis()
+
+        for (i in 0 until count) {
+            val spec = conf.pets[i]
+            try {
+                var paramsRef: WindowManager.LayoutParams? = null
+                var viewRef: View? = null
+
+                val pet = Pet(this, conf, spec) { x, y, ww, hh ->
+                    val p = paramsRef
+                    val v = viewRef
+                    if (p != null && v != null) {
+                        p.x = x
+                        p.y = y
+                        p.width = ww
+                        p.height = hh
+                        try {
+                            w.updateViewLayout(v, p)
+                        } catch (_: Throwable) {
+                        }
+                    }
+                }
+                // 依照 Z Fold 8 目前是外螢幕還是內螢幕自動縮放，並保持各自身高比例
+                pet.onScreenChanged(scaleOnFold = true)
+                pet.allowEdgeHide = Prefs.edgeHideOn(this)
+                pet.onLongPress = { showActionMenu(pet) }
+                pet.onTap = { onPetTapped(pet) }
+                pet.onThrown = { onPetThrown(pet) }
+                pet.onSettled = { onPetSettled(pet) }
+                pet.onHiddenChange = { hidden -> onPetHiddenChange(pet, hidden) }
+
+                val lp = WindowManager.LayoutParams(
+                    pet.sizePx,
+                    pet.heightPx,
+                    WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                        WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                        WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+                        WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
+                    PixelFormat.TRANSLUCENT,
+                )
+                lp.gravity = Gravity.TOP or Gravity.START
+                lp.x = pet.x.toInt()
+                lp.y = pet.y.toInt()
+
+                paramsRef = lp
+                viewRef = pet.view
+
+                Diag.record(this, "addView: ${spec.name} ${lp.width}x${lp.height} @ (${lp.x},${lp.y})")
+                w.addView(pet.view, lp)
+                pet.refreshWindow()
+                pet.start()
+                held.add(Held(pet, pet.view, lp))
+                Diag.record(this, "宠物已创建: ${spec.name}")
+            } catch (t: Throwable) {
+                Diag.record(this, "创建宠物失败（${spec.name}）", t)
+            }
+        }
+        Diag.record(this, "spawnAll 完成，成功 ${held.size} 只")
+
+        handler.postDelayed({ sayFrom("greet", force = true) }, 1600L)
+    }
+
+    private fun teardown() {
+        handler.removeCallbacks(tickRunnable)
+        dismissMenu()
+        dismissBubble()
+        val w = wm
+        for (h in held) {
+            try { h.pet.release() } catch (_: Throwable) {}
+            try { w?.removeView(h.view) } catch (_: Throwable) {}
+        }
+        held.clear()
+    }
+
+    // ------------------------------------------------------------ 台词气泡
+
+    private class BubbleTail(ctx: Context) : View(ctx) {
+        private val path = Path()
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0xF7FFFFFF.toInt()
+            style = Paint.Style.FILL
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            path.reset()
+            path.moveTo(0f, 0f)
+            path.lineTo(width.toFloat(), 0f)
+            path.lineTo(width / 2f, height.toFloat())
+            path.close()
+            canvas.drawPath(path, paint)
+        }
+    }
+
+    private fun say(pet: Pet, text: String) {
+        val w = wm ?: return
+        dismissBubble()
+        val d = resources.displayMetrics.density
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+        }
+        val tv = TextView(this).apply {
+            this.text = text
+            setTextColor(0xFF16223B.toInt())
+            textSize = 14f
+            includeFontPadding = false
+            setPadding((14 * d).toInt(), (9 * d).toInt(), (14 * d).toInt(), (9 * d).toInt())
+            maxWidth = (232 * d).toInt()
+            background = GradientDrawable().apply {
+                cornerRadius = 16f * d
+                setColor(0xF7FFFFFF.toInt())
+                setStroke((1.5f * d).toInt(), 0x664E6BFF.toInt())
+            }
+        }
+        box.addView(
+            tv,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ),
+        )
+        box.addView(
+            BubbleTail(this),
+            LinearLayout.LayoutParams((14 * d).toInt(), (8 * d).toInt()),
+        )
+        val maxW = (resources.displayMetrics.widthPixels * 0.8f).toInt()
+        box.measure(
+            View.MeasureSpec.makeMeasureSpec(maxW, View.MeasureSpec.AT_MOST),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
+        )
+        val bw = box.measuredWidth.coerceAtLeast((48 * d).toInt())
+        val bh = box.measuredHeight.coerceAtLeast((28 * d).toInt())
+
+        val lp = WindowManager.LayoutParams(
+            bw,
+            bh,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT,
+        )
+        lp.gravity = Gravity.TOP or Gravity.START
+        placeBubble(lp, bw, bh, pet)
+        Diag.record(this, "气泡 ${bw}x${bh} @(${lp.x},${lp.y}) 「$text」")
+
+        try {
+            w.addView(box, lp)
+            val now = SystemClock.uptimeMillis()
+            bubbleRoot = box
+            bubbleParams = lp
+            bubblePet = pet
+            bubbleUntilMs = now + 3600L
+            lastBubbleMs = now
+        } catch (t: Throwable) {
+            Diag.record(this, "气泡创建失败", t)
+            bubbleRoot = null
+            bubbleParams = null
+            bubblePet = null
+        }
+    }
+
+    private fun placeBubble(lp: WindowManager.LayoutParams, bw: Int, bh: Int, pet: Pet) {
+        if (bw <= 0 || bh <= 0) return
+        val dm = resources.displayMetrics
+        val d = dm.density
+        val pad = (8 * d).toInt()
+        var bx = pet.windowLeftPx + pet.sizePx / 2 - bw / 2
+        val maxX = dm.widthPixels - bw - pad
+        bx = bx.coerceIn(pad, maxX.coerceAtLeast(pad))
+        var by = pet.y.toInt() - bh - (6 * d).toInt()
+        if (by < (28 * d).toInt()) {
+            by = pet.y.toInt() + pet.heightPx + (6 * d).toInt()
+        }
+        lp.x = bx
+        lp.y = by
+    }
+
+    private fun followBubble() {
+        val v = bubbleRoot ?: return
+        val lp = bubbleParams ?: return
+        val pet = bubblePet ?: return
+        if (SystemClock.uptimeMillis() > bubbleUntilMs) {
+            dismissBubble()
+            return
+        }
+        val oldX = lp.x
+        val oldY = lp.y
+        placeBubble(lp, v.measuredWidth, v.measuredHeight, pet)
+        if (lp.x == oldX && lp.y == oldY) return
+        try {
+            wm?.updateViewLayout(v, lp)
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun dismissBubble() {
+        val v = bubbleRoot ?: return
+        bubbleRoot = null
+        bubbleParams = null
+        bubblePet = null
+        try {
+            wm?.removeView(v)
+        } catch (_: Throwable) {
+        }
+    }
+
+    // ------------------------------------------------------------ 碎碎念触发
+
+    private fun sayFrom(category: String, force: Boolean = false, targetPet: Pet? = null) {
+        try {
+            if (category != "summon" && !Prefs.bubbleOn(this)) return
+            val l = lines ?: return
+            val pet = targetPet ?: held.randomOrNull()?.pet ?: return
+            val now = SystemClock.uptimeMillis()
+            if (!force && now - lastBubbleMs < 20_000L) return
+            val text = l.pick(category) ?: return
+            say(pet, text)
+        } catch (t: Throwable) {
+            Diag.record(this, "sayFrom($category) 失败", t)
+        }
+    }
+
+    private fun onPetTapped(pet: Pet) {
+        val now = SystemClock.uptimeMillis()
+        lastInteractMs = now
+        if (now - tapWindowMs > 6000L) {
+            tapWindowMs = now
+            tapCount = 0
+        }
+        tapCount++
+        if (tapCount >= 5) {
+            tapCount = 0
+            sayFrom("tapped", targetPet = pet)
+        }
+    }
+
+    private fun onPetThrown(pet: Pet) {
+        lastInteractMs = SystemClock.uptimeMillis()
+        if (Random.nextDouble() < 0.45) sayFrom("drag", targetPet = pet)
+    }
+
+    private fun onPetSettled(pet: Pet) {
+        lastInteractMs = SystemClock.uptimeMillis()
+    }
+
+    private fun onPetHiddenChange(pet: Pet, hidden: Boolean) {
+        if (hidden) {
+            handler.postDelayed({
+                if (bubbleRoot == null) sayFrom("edge", targetPet = pet)
+            }, 700L)
+        }
+    }
+
+    private fun periodOf(hour: Int): String? = when {
+        hour in 5..10 -> "morning"
+        hour in 11..13 -> "noon"
+        hour in 19..22 -> "night"
+        hour == 23 || hour in 0..4 -> "late"
+        else -> null
+    }
+
+    private fun tickSpeech(now: Long) {
+        if (held.isEmpty()) return
+
+        val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+        val period = periodOf(hour)
+        if (period != null && period != lastPeriod) {
+            lastPeriod = period
+            handler.postDelayed({ sayFrom(period) }, 4000L + Random.nextLong(6000L))
+        }
+
+        val idle = now - lastInteractMs
+        if (idle > 90_000L && now - lastBubbleMs > 120_000L) {
+            sayFrom(if (idle > 600_000L) "busy" else "idle")
+        }
+    }
+
+    // ------------------------------------------------------------ 长按动作菜单
+
+    private fun dismissMenu() {
+        val v = menuView ?: return
+        menuView = null
+        try {
+            wm?.removeView(v)
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun showActionMenu(pet: Pet) {
+        val w = wm ?: return
+        val conf = cfg ?: return
+        dismissMenu()
+
+        val dm = resources.displayMetrics
+        val d = dm.density
+
+        val root = FrameLayout(this)
+        root.setBackgroundColor(0xB3000000.toInt())
+        root.setOnClickListener { dismissMenu() }
+
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((16 * d).toInt(), (14 * d).toInt(), (16 * d).toInt(), (14 * d).toInt())
+            background = GradientDrawable().apply {
+                cornerRadius = 18f * d
+                setColor(0xFF161A21.toInt())
+                setStroke((1 * d).toInt(), 0xFF2C3442.toInt())
+            }
+            setOnClickListener {}
+        }
+        root.addView(
+            panel,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                (dm.heightPixels * 0.66f).toInt(),
+                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,
+            ).apply { setMargins((12 * d).toInt(), 0, (12 * d).toInt(), (12 * d).toInt()) },
+        )
+
+        panel.addView(
+            TextView(this).apply {
+                text = getString(R.string.menu_title) + " · " + pet.spec.name
+                setTextColor(0xFFEAF1F8.toInt())
+                textSize = 16f
+                setPadding((4 * d).toInt(), 0, (4 * d).toInt(), (8 * d).toInt())
+            },
+        )
+
+        val scroll = ScrollView(this)
+        panel.addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        scroll.addView(list)
+
+        fun addRow(text: String, onClick: () -> Unit) {
+            val tv = TextView(this).apply {
+                this.text = text
+                setTextColor(0xFFCFDCEA.toInt())
+                textSize = 14f
+                setPadding((8 * d).toInt(), (12 * d).toInt(), (8 * d).toInt(), (12 * d).toInt())
+                isClickable = true
+                setOnClickListener { onClick() }
+            }
+            list.addView(
+                tv,
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT),
+            )
+        }
+
+        fun addSection(title: String, slugs: List<String>) {
+            if (slugs.isEmpty()) return
+            val head = TextView(this).apply {
+                this.text = "▸ $title (${slugs.size})"
+                setTextColor(0xFF8FB6E8.toInt())
+                textSize = 14f
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+                setPadding((6 * d).toInt(), (12 * d).toInt(), (6 * d).toInt(), (8 * d).toInt())
+                isClickable = true
+            }
+            val body = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                visibility = View.GONE
+            }
+            list.addView(head)
+            list.addView(body)
+            for (slug in slugs) {
+                val tv = TextView(this).apply {
+                    text = conf.nameOf(slug)
+                    setTextColor(0xFFCFDCEA.toInt())
+                    textSize = 14f
+                    setPadding((24 * d).toInt(), (9 * d).toInt(), (8 * d).toInt(), (9 * d).toInt())
+                    isClickable = true
+                    setOnClickListener {
+                        dismissMenu()
+                        pet.playAction(slug)
+                    }
+                }
+                body.addView(
+                    tv,
+                    LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT),
+                )
+            }
+            head.setOnClickListener {
+                val opening = body.visibility != View.VISIBLE
+                body.visibility = if (opening) View.VISIBLE else View.GONE
+                head.text = (if (opening) "▾ " else "▸ ") + "$title (${slugs.size})"
+            }
+        }
+
+        addRow(getString(R.string.menu_speak)) {
+            dismissMenu()
+            lastInteractMs = SystemClock.uptimeMillis()
+            sayFrom("summon", force = true, targetPet = pet)
+            conf.categories.firstOrNull { it.id.contains("文字") }
+                ?.actions?.randomOrNull()
+                ?.let { slug -> pet.playAction(slug) }
+        }
+        addRow("↺ 回到初始位置") {
+            dismissMenu()
+            pet.resetPosition()
+        }
+        addRow("⇄ 翻转朝向") {
+            dismissMenu()
+            pet.flip()
+        }
+        addRow("✕ 收起来") {
+            dismissMenu()
+            Prefs.setRunning(this, false)
+            stopSelf()
+        }
+
+        addSection("待机", conf.idle)
+        addSection("转向", conf.turn)
+        addSection("拖拽", conf.drag)
+        addSection("点击回应", conf.clicks)
+        addSection("移动", conf.moves.map { it.slug })
+        for (cat in conf.categories) addSection("随机动作 · ${cat.id}", cat.actions)
+
+        val lp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT,
+        )
+        lp.gravity = Gravity.TOP or Gravity.START
+        try {
+            w.addView(root, lp)
+            menuView = root
+        } catch (t: Throwable) {
+            Diag.record(this, "动作菜单创建失败", t)
+        }
+    }
+
+    // ------------------------------------------------------------ 帧循环
+
+    private val tickRunnable = object : Runnable {
+        override fun run() {
+            var active = false
+            for (h in held) {
+                try {
+                    if (h.pet.tick()) active = true
+                } catch (t: Throwable) {
+                    Diag.record(this@PetService, "tick 异常", t)
+                }
+            }
+            try {
+                followBubble()
+            } catch (t: Throwable) {
+                Diag.record(this@PetService, "followBubble 异常", t)
+            }
+            val n = SystemClock.uptimeMillis()
+            if (n - lastSpeechCheck > 1000L) {
+                lastSpeechCheck = n
+                try {
+                    tickSpeech(n)
+                } catch (t: Throwable) {
+                    Diag.record(this@PetService, "tickSpeech 异常", t)
+                }
+            }
+            handler.postDelayed(this, if (active) 16L else 66L)
+        }
+    }
+
+    private fun startTicker() {
+        handler.removeCallbacks(tickRunnable)
+        handler.post(tickRunnable)
+    }
+
+    override fun onDestroy() {
+        try { teardown() } catch (t: Throwable) { Log.w(TAG, "onDestroy: ${t.message}") }
+        super.onDestroy()
+    }
+}
