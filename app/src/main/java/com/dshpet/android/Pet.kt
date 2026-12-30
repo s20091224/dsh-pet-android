@@ -17,14 +17,6 @@ import kotlin.random.Random
 
 /**
  * 一只桌宠的完整运行时：动画链 + 触摸交互 + 拖拽/甩抛物理 + 屏幕漫游 + 贴边躲藏。
- *
- * 与电脑版的对应关系（dsh-pet 源码）：
- *  - 物理与常量        → src/shared/physics.ts（见 Physics.kt，逐行移植，未改数值）
- *  - 命中框/比例        → src/shared/constants.ts（HIT_BOX 200..440 / 640）
- *  - 角落定位          → src/shared/motion.ts anchorPixel()
- *  - 动画链权重        → assets/config.jsonc animationWeights + categories
- * 手机端去掉了对话/余额/通知，因此没有任何网络与 LLM 调用（v1.6 起加了本地台词气泡，
- * 台词全部来自 assets/lines.json，不联网）。
  */
 class Pet(
     private val context: Context,
@@ -97,13 +89,9 @@ class Pet(
     private var moveDurationMs = MOVE_WINDOW_MS
 
     // ---- 贴边躲藏 ----
-    /** 是否允许贴边躲藏（设置页可关） */
     var allowEdgeHide = true
-    /** -1 = 贴在左边缘，+1 = 贴在右边缘，0 = 没贴边 */
     private var snapEdge = 0
-    /** 躲藏位移目标（负数往左缩，正数往右缩） */
     private var hideTargetPx = 0.0
-    /** 躲藏位移当前值（每帧平滑逼近目标） */
     private var hideNowPx = 0.0
     private var hidden = false
     private var lastInteractMs = 0L
@@ -115,15 +103,10 @@ class Pet(
 
     private val canvasView = PetCanvas(context)
 
-    /** 长按回调（Service 里挂上一个「动作菜单」） */
     var onLongPress: (() -> Unit)? = null
-    /** 点一下（Service 用来统计连点 → 说一句「被戳烦了」） */
     var onTap: (() -> Unit)? = null
-    /** 被甩出去 */
     var onThrown: (() -> Unit)? = null
-    /** 拖拽/抛掷彻底停下来（含落到边缘吸附） */
     var onSettled: (() -> Unit)? = null
-    /** 缩进去躲起来 / 探出来 */
     var onHiddenChange: ((Boolean) -> Unit)? = null
 
     private var pressed = false
@@ -155,6 +138,30 @@ class Pet(
         push()
     }
 
+    /** 摺疊機展開/收合或旋轉螢幕時呼叫：鎖定 16:9 不變形，並把跑出螢幕外的角色拉回來 */
+    fun onScreenChanged(scaleOnFold: Boolean = true) {
+        val dm = context.resources.displayMetrics
+        val screenW = dm.widthPixels.toDouble()
+        val screenH = dm.heightPixels.toDouble()
+
+        val targetSizeDp = if (scaleOnFold && dm.widthPixels < 1200) {
+            (spec.size * 0.8).toInt().coerceAtLeast(80)
+        } else {
+            spec.size
+        }
+        sizePx = (targetSizeDp * density).toInt().coerceAtLeast(64)
+        heightPx = (sizePx * 9 / 16).coerceAtLeast(36)
+        canvasView.updateLayoutSize(sizePx, heightPx)
+
+        x = x.coerceIn(0.0, (screenW - sizePx).coerceAtLeast(0.0))
+        y = y.coerceIn(0.0, (screenH - heightPx).coerceAtLeast(0.0))
+        hideNowPx = 0.0
+        hideTargetPx = 0.0
+        snapEdge = 0
+        push()
+        canvasView.invalidate()
+    }
+
     private fun sideAllow(): Double = sizePx * 200.0 / 640.0
 
     private fun bounds(): Bounds {
@@ -167,7 +174,6 @@ class Pet(
         )
     }
 
-    /** motion.ts anchorPixel()：角落 + 边距 → 左上角 */
     private fun anchorPixel(): Pair<Double, Double> {
         val dm = context.resources.displayMetrics
         val w = dm.widthPixels.toDouble()
@@ -181,17 +187,14 @@ class Pet(
             "top-left" -> Pair(left, top)
             "bottom-left" -> Pair(left, bottom)
             "bottom-right" -> Pair(right, bottom)
-            else -> Pair(right, top)   // top-right
+            else -> Pair(right, top)
         }
     }
 
-    /** 实际提交给 WindowManager 的 x（含躲藏位移） */
     private fun windowX(): Double = x + hideNowPx
 
-    /** 给台词气泡等外部定位用的窗口左边缘（含躲藏位移） */
     val windowLeftPx: Int get() = windowX().toInt()
 
-    /** 回到配置的角落（右键菜单/设置里用） */
     fun resetPosition() {
         mode = Mode.IDLE
         snapEdge = 0
@@ -204,7 +207,6 @@ class Pet(
         playIdle()
     }
 
-    /** 供 Service 摆放「第二只、第三只」：整体位移一段距离 */
     fun shiftBy(dx: Double, dy: Double) {
         x += dx
         y += dy
@@ -212,7 +214,6 @@ class Pet(
         push()
     }
 
-    /** 初始摆放用：位移之后把「整只」夹进屏幕，保证一定看得见（物理边界允许半只出屏） */
     fun shiftByVisible(dx: Double, dy: Double) {
         x += dx
         y += dy
@@ -226,7 +227,6 @@ class Pet(
         onMove(windowX().toInt(), y.toInt(), sizePx, heightPx)
     }
 
-    /** 外部（Service）把窗口加上去之后调用一次，把当前位置同步给 WindowManager */
     fun refreshWindow() = push()
 
     private fun clampToScreen() {
@@ -239,7 +239,6 @@ class Pet(
 
     private fun hideAmountPx(): Double = sizePx * HIDE_RATIO
 
-    /** 任何一次交互都要「叫醒」她：探出来，并重置闲置计时 */
     private fun wake() {
         lastInteractMs = SystemClock.uptimeMillis()
         if (hidden) setHidden(false)
@@ -256,10 +255,6 @@ class Pet(
         }
     }
 
-    /**
-     * 松手/落地后判断：贴着左右边缘就吸附过去（贴边时朝向屏幕内侧）。
-     * 这是桌宠的常见行为——往边上一丢，她就自己靠过去，闲置一会儿还会缩起来。
-     */
     private fun snapIfNearEdge() {
         lastInteractMs = SystemClock.uptimeMillis()
         if (!allowEdgeHide) {
@@ -293,7 +288,6 @@ class Pet(
 
     // ---------------------------------------------------------------- 动画播放
 
-    /** 当前是否在播（供链式调度判断） */
     private fun isPlaying(): Boolean {
         val d = current ?: return false
         return d.isRunning
@@ -309,14 +303,15 @@ class Pet(
         io.execute {
             var d: AnimatedImageDrawable? = null
             try {
-                val src = ImageDecoder.createSource(context.assets, "webp/$slug.webp")
+                // 依角色 id 讀取各自資料夾：assets/webp/keroro/a058.webp 等
+                val src = ImageDecoder.createSource(context.assets, "webp/${spec.id}/$slug.webp")
                 val decoded = ImageDecoder.decodeDrawable(src)
                 if (decoded is AnimatedImageDrawable) d = decoded
             } catch (t: Throwable) {
-                Log.w(TAG, "解码失败 $slug: ${t.message}")
+                Log.w(TAG, "解码失败 ${spec.id}/$slug: ${t.message}")
             }
             canvasView.post {
-                if (token != loadToken) return@post      // 已被更新的动画取代
+                if (token != loadToken) return@post
                 val dd = d ?: run { onEnd?.invoke(); return@post }
                 dd.repeatCount = 1
                 dd.callback = canvasView
@@ -325,24 +320,17 @@ class Pet(
                 currentSlug = slug
                 dd.start()
                 canvasView.invalidate()
-                Log.i(TAG, "play $slug ${cfg.durationOf(slug)}ms")
+                Log.i(TAG, "play ${spec.id}/$slug ${cfg.durationOf(slug)}ms")
                 scheduleClipEnd(slug, token, onEnd)
             }
         }
     }
 
-    /**
-     * 按「这段动画播一遍的时长」收尾，与 repeat 语义彻底解耦。
-     *
-     * 旧实现用轮询 `isRunning` 判断播完，但 `AnimatedImageDrawable.repeatCount = 1`
-     * 在多数机型上表示「再重复一次」= 一共播两遍，于是用户看到每个动作都做两遍。
-     * 改成毫秒级定时：到点强制 stop，再交给 onEnd 接下一段。
-     */
     private fun scheduleClipEnd(slug: String, token: Int, onEnd: (() -> Unit)?) {
         val ms = cfg.durationOf(slug).coerceIn(500, 30_000).toLong()
         canvasView.postDelayed({
             if (token != loadToken) return@postDelayed
-            Log.i(TAG, "end $slug token=$token cur=$loadToken")
+            Log.i(TAG, "end ${spec.id}/$slug token=$token cur=$loadToken")
             current?.stop()
             onEnd?.invoke()
         }, ms)
@@ -360,12 +348,7 @@ class Pet(
         return items.lastOrNull()
     }
 
-    /**
-     * 权重选下一段：idle/turn/move 各占配置权重，剩余 80% 全给「随机动作分类」。
-     * 与 dsh-pet 客户端一致（默认 idle 10 / turn 5 / move 5，其余随机动作）。
-     */
     private fun scheduleNext() {
-        Log.i(TAG, "-> scheduleNext")
         val wIdle = max(cfg.weightIdle, 0)
         val wTurn = max(cfg.weightTurn, 0)
         val wMove = max(cfg.weightMove, 0)
@@ -381,7 +364,6 @@ class Pet(
     }
 
     private fun playIdle() {
-        Log.i(TAG, "-> playIdle")
         if (cfg.idle.isEmpty()) { playRandomAction(); return }
         mode = Mode.IDLE
         play(cfg.idle.random()) { scheduleNext() }
@@ -397,7 +379,6 @@ class Pet(
     }
 
     private fun playRandomAction() {
-        Log.i(TAG, "-> playRandomAction")
         val cat = pickByWeight(cfg.categories)
         if (cat == null || cat.actions.isEmpty()) { playIdle(); return }
         forcedNoMirror = cat.noMirror
@@ -408,49 +389,37 @@ class Pet(
         }
     }
 
-    /** 漫游：朝当前朝向走一段（距离按 size/462 等比缩放），越界则夹回可走范围 */
     private fun playMove() {
-        Log.i(TAG, "-> playMove")
         if (cfg.moves.isEmpty()) { playIdle(); return }
-        // 缩在屏幕边上时不要乱走，否则会「半只身子悬在屏幕中间」
         if (hidden || hideTargetPx != 0.0) { playIdle(); return }
         val act = cfg.moves.random()
         val scale = sizePx / PetConfig.PET_REF_WIDTH
         val dist = Random.nextDouble(act.minDist, max(act.maxDist, act.minDist + 1.0)) * scale
-        // 统一换算到「框中心」再比较：`x` 是左上角，直接拿它和中心边界比会偏半个身位，
-        // 这正是随机漫游时她会跑出屏幕的原因。
         val halfW = sizePx / 2.0
         val margin = cfg.moveMargin * density
         val dm = context.resources.displayMetrics
         val centerX = x + halfW
         val targetCenter = centerX + facing * dist
-        // 漫游必须整只留在屏幕内：这里不沿用拖拽/甩抛的 sideAllow（那会允许贴边出屏）。
         val minLeft = minOf(margin, (dm.widthPixels - sizePx) / 2.0).coerceAtLeast(0.0)
         val maxLeft = maxOf(minLeft, dm.widthPixels - sizePx - minLeft)
         val leftBound = minLeft + halfW
         val rightBound = maxLeft + halfW
-        // 越界时不再「掉头待机」——把目标夹回可走范围，让她走到边上就停，
-        // 这样既不会出屏，也不会因为一次越界就浪费掉整条漫游。
         val clamped = targetCenter.coerceIn(leftBound, rightBound)
         if (abs(clamped - centerX) < 4.0) {
-            // 已经贴边且朝外，没得走：掉头，下一条再来
             facing = -facing
             canvasView.invalidate()
-            Log.i(TAG, "move skip: at edge center=$centerX facing=$facing")
             playIdle()
             return
         }
         mode = Mode.MOVE
         moveFromX = x
         moveToX = (clamped - halfW).coerceIn(minLeft, maxLeft)
-        Log.i(TAG, "move dist=${dist.toInt()} facing=$facing center=$centerX -> ${clamped.toInt()}  left=[$minLeft..$maxLeft]  x=$x -> $moveToX")
         moveStartMs = SystemClock.uptimeMillis()
         moveDurationMs = MOVE_WINDOW_MS
         play(act.slug) {
             x = moveToX
             push()
             mode = Mode.IDLE
-            // 走完再判一次贴边：走过来正好停在边上就自己靠过去
             snapIfNearEdge()
             scheduleNext()
         }
@@ -479,7 +448,6 @@ class Pet(
     }
 
     private fun onTap() {
-        Log.i(TAG, "-> onTap")
         wake()
         squash(Physics.SQ_SQUASH)
         onTap?.invoke()
@@ -529,7 +497,6 @@ class Pet(
             Mode.MOVE -> {
                 val elapsed = now - moveStartMs
                 val p = (elapsed.toDouble() / moveDurationMs).coerceIn(0.0, 1.0)
-                // 中段匀速、两端缓入缓出（近似 leadSec/tailSec 的效果）
                 val eased = if (p < 0.2) (p / 0.2).let { it * it * (3 - 2 * it) * 0.2 }
                 else if (p > 0.8) 1.0 - ((1 - p) / 0.2).let { it * it * (3 - 2 * it) } * 0.2
                 else p
@@ -540,8 +507,6 @@ class Pet(
             Mode.IDLE -> {}
         }
 
-        // 贴边躲藏：先按当前位置重新判定贴边状态。
-        // 不能只信 snapEdge——松手贴边后又被拖走时它会过期，过期会导致在屏幕中间缩出去。
         if (!dragging) {
             val dm = context.resources.displayMetrics
             val slop = SNAP_SLOP_DP * density
@@ -555,7 +520,6 @@ class Pet(
                 if (near == 0 && hidden) setHidden(false)
             }
         }
-        // 闲置够久 → 缩进去；位移每帧平滑逼近目标
         if (allowEdgeHide && !hidden && snapEdge != 0 && now - lastInteractMs > HIDE_DELAY_MS) {
             setHidden(true)
         }
@@ -577,8 +541,6 @@ class Pet(
             active = true
         }
 
-        // 动画链由 start() 启动、由每段动画的 onEnd 续接；
-        // 这里绝不能兜底调用 scheduleNext()——解码是异步的，每帧重触发会不停取消上一段解码。
         return active
     }
 
@@ -597,7 +559,6 @@ class Pet(
         current = null
     }
 
-    /** 点播指定动画（长按动作菜单用），播完自动回到随机链 */
     fun playAction(slug: String) {
         wake()
         mode = Mode.IDLE
@@ -607,7 +568,6 @@ class Pet(
         play(slug) { scheduleNext() }
     }
 
-    /** 左右翻转朝向 */
     fun flip() {
         facing = if (facing == 1) -1 else 1
         forcedNoMirror = false
@@ -622,9 +582,6 @@ class Pet(
         }
 
         fun updateLayoutSize(w: Int, h: Int) {
-            // 注意：View.setLayoutParams(null) 会抛 NPE，而视图挂到 WindowManager 之前
-            // layoutParams 就是 null。窗口尺寸由 Service 的 WindowManager.LayoutParams 决定，
-            // 这里只在已存在 LP 时同步一下，绝不能让 null 回流。
             val lp = layoutParams ?: return
             lp.width = w
             lp.height = h
@@ -644,7 +601,7 @@ class Pet(
                 sy = Physics.squashScale(u, squashAmount)
             }
             canvas.save()
-            canvas.translate(w / 2f, h)          // 以脚底中点为锚点
+            canvas.translate(w / 2f, h)
             canvas.scale(if (mirror) -1f else 1f, sy.toFloat())
             canvas.translate(-w / 2f, -h)
             d.setBounds(0, 0, width, height)
@@ -652,7 +609,6 @@ class Pet(
             canvas.restore()
         }
 
-        // Drawable.Callback：动画帧推进时重绘
         override fun invalidateDrawable(who: Drawable) = invalidate()
         override fun scheduleDrawable(who: Drawable, what: Runnable, whenMs: Long) {
             postDelayed(what, whenMs)
@@ -667,7 +623,6 @@ class Pet(
             val rawY = event.rawY.toDouble()
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    Log.i(TAG, "-> down raw=(${rawX.toInt()},${rawY.toInt()}) win=(${windowX().toInt()},${y.toInt()})")
                     wake()
                     downRawX = rawX
                     downRawY = rawY
@@ -692,19 +647,16 @@ class Pet(
                     val dist = Math.hypot(rawX - downRawX, rawY - downRawY)
                     if (!dragging && dist > DRAG_SLOP_DP * density) {
                         dragging = true
-                        pressed = false   // 一旦拖动就不再算长按
+                        pressed = false
                         canvasView.removeCallbacks(longPressRunnable)
                         playDragIfAny()
                     }
                     if (dragging) {
                         mode = Mode.DRAG
-                        // 从「缩进去」的状态拖出来时要把当前躲藏位移算进去：
-                        // 视觉位置 = x + hideNowPx，光动 x 会让她一边探出一边跑偏
                         dragTargetX = rawX - grabDX - hideNowPx
                         dragTargetY = rawY - grabDY
                         dragVX = 0.0
                         dragVY = 0.0
-                        // 拖动中让动画跟着朝向走
                         val wx = windowX()
                         if (dragTargetX > wx + 2) { facing = 1; forcedNoMirror = false }
                         else if (dragTargetX < wx - 2) { facing = -1; forcedNoMirror = false }
@@ -712,17 +664,14 @@ class Pet(
                     return true
                 }
                 MotionEvent.ACTION_UP -> {
-                    Log.i(TAG, "-> up drag=$dragging long=$longPressFired")
                     pressed = false
                     canvasView.removeCallbacks(longPressRunnable)
                     val now = nowMs()
                     if (longPressFired) {
-                        // 长按已经弹出动作菜单，抬手不再触发点击回应
                         longPressFired = false
                         dragging = false
                         return true
                     }
-                    // 拖拽结束时把残余的躲藏位移并进 x，避免松手后她自己往边上滑
                     if (dragging && hideNowPx != 0.0) {
                         this@Pet.x += hideNowPx
                         hideNowPx = 0.0
