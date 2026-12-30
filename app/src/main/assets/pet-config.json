@@ -1,12 +1,44 @@
 {
   "pets": [
     {
-      "id": "main",
-      "name": "大肥鱼",
-      "size": 150,
+      "id": "keroro",
+      "name": "Keroro 軍曹",
+      "size": 135,
       "corner": "top-right",
-      "marginX": 24,
-      "marginY": 100
+      "marginX": 20,
+      "marginY": 110
+    },
+    {
+      "id": "tamama",
+      "name": "Tamama 二等兵",
+      "size": 120,
+      "corner": "top-left",
+      "marginX": 20,
+      "marginY": 110
+    },
+    {
+      "id": "giroro",
+      "name": "Giroro 伍長",
+      "size": 130,
+      "corner": "bottom-right",
+      "marginX": 20,
+      "marginY": 140
+    },
+    {
+      "id": "kururu",
+      "name": "Kururu 曹長",
+      "size": 125,
+      "corner": "bottom-left",
+      "marginX": 20,
+      "marginY": 140
+    },
+    {
+      "id": "dororo",
+      "name": "Dororo 兵長",
+      "size": 125,
+      "corner": "top-right",
+      "marginX": 140,
+      "marginY": 240
     }
   ],
   "names": {
