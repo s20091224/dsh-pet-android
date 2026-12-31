@@ -12,11 +12,10 @@ import android.view.View
 import java.util.concurrent.Executors
 import kotlin.math.abs
 import kotlin.math.max
-import kotlin.math.min
 import kotlin.random.Random
 
 /**
- * 一只桌宠的完整运行时：动画链 + 触摸交互 + 拖拽/甩抛物理 + 屏幕漫游 + 贴边躲藏。
+ * 一隻桌寵的完整執行時：動畫鏈 + 觸控互動 + 拖拽/甩拋物理 + 螢幕漫遊 + 貼邊躲藏。
  */
 class Pet(
     private val context: Context,
@@ -26,38 +25,42 @@ class Pet(
 ) {
     companion object {
         private const val TAG = "DshPet"
-        /** 移动动画名义时长（10s 片段减去两端 lead/tail 约 2s+2s） */
+        /** 移動動畫名義時長（10s 片段減去兩端 lead/tail 約 2s+2s） */
         private const val MOVE_WINDOW_MS = 6000L
-        /** 拖出这个距离才算拖拽（dp） */
+        /** 拖出這個距離才算拖拽（dp） */
         private const val DRAG_SLOP_DP = 5.0
-        /** 松手时离边缘多近就吸附过去（dp） */
+        /** 鬆手時離邊緣多近就吸附過去（dp） */
         private const val SNAP_SLOP_DP = 30.0
-        /** 吸附后闲置多久缩进去躲起来 */
+        /** 吸附後閒置多久縮進去躲起來 */
         private const val HIDE_DELAY_MS = 12_000L
-        /** 躲起来时藏掉多少比例的身子（0.55 = 只露 45%） */
+        /** 躲起來時藏掉多少比例的身子（0.55 = 只露 45%） */
         private const val HIDE_RATIO = 0.55
-        /** 躲藏位移的每帧平滑系数 */
+        /** 躲藏位移的每幀平滑係數 */
         private const val HIDE_LERP = 0.18
-        /** 载入解压/解码动画用的后台线程 */
+        /** 載入解壓/解碼動畫用的背景執行緒 */
         private val io = Executors.newSingleThreadExecutor()
     }
 
-    private val density = context.resources.displayMetrics.density
+    private val density get() = context.resources.displayMetrics.density
 
-    /** 宠物盒宽度（屏幕 px） */
+    /** 寵物盒寬度（螢幕 px） */
     var sizePx: Int = 0
         private set
     var heightPx: Int = 0
         private set
 
-    /** 包围盒左上角（屏幕 px，不含躲藏位移） */
+    /** 記錄上一次螢幕尺寸，用於摺疊機切換時按比例映射座標 */
+    private var lastScreenW = 0.0
+    private var lastScreenH = 0.0
+
+    /** 包圍盒左上角（螢幕 px，不含躲藏位移） */
     var x = 0.0
         private set
     var y = 0.0
         private set
 
     private var facing = 1                 // 1 = 朝右，-1 = 朝左
-    private var forcedNoMirror = false      // 文字类动作不镜像
+    private var forcedNoMirror = false      // 文字類動作不鏡像
 
     private var current: AnimatedImageDrawable? = null
     private var currentSlug: String? = null
@@ -79,16 +82,16 @@ class Pet(
     private var downAtMs = 0.0
     private var dragging = false
 
-    // ---- 抛掷 ----
+    // ---- 拋擲 ----
     private var body = Body(0.0, 0.0, 0.0, 0.0)
 
-    // ---- 漫游 ----
+    // ---- 漫遊 ----
     private var moveFromX = 0.0
     private var moveToX = 0.0
     private var moveStartMs = 0L
     private var moveDurationMs = MOVE_WINDOW_MS
 
-    // ---- 贴边躲藏 ----
+    // ---- 貼邊躲藏 ----
     var allowEdgeHide = true
     private var snapEdge = 0
     private var hideTargetPx = 0.0
@@ -96,7 +99,7 @@ class Pet(
     private var hidden = false
     private var lastInteractMs = 0L
 
-    // ---- Q 弹 ----
+    // ---- Q 彈 ----
     private var squashAtMs = 0L
     private var squashAmount = Physics.SQ_SQUASH
     private var squashActive = false
@@ -121,7 +124,15 @@ class Pet(
     }
 
     init {
-        applyScale(spec.size)
+        val dm = context.resources.displayMetrics
+        lastScreenW = dm.widthPixels.toDouble()
+        lastScreenH = dm.heightPixels.toDouble()
+
+        val (initW, initH) = calculatePetSize(dm.widthPixels)
+        sizePx = initW
+        heightPx = initH
+        canvasView.updateLayoutSize(sizePx, heightPx)
+
         val (ax, ay) = anchorPixel()
         x = ax
         y = ay
@@ -131,6 +142,18 @@ class Pet(
 
     // ---------------------------------------------------------------- 尺寸/位置
 
+    /** 針對 Galaxy Z Fold 8 內外屏自動計算 16:9 尺寸 */
+    private fun calculatePetSize(screenW: Int): Pair<Int, Int> {
+        val swDp = context.resources.configuration.smallestScreenWidthDp
+        val isUnfoldedInnerScreen = swDp >= 600
+
+        // 外屏佔寬度 27%；展開內屏改佔 18%（實際視覺約放大 1.25–1.35 倍，5 隻同屏不遮擋）
+        val widthRatio = if (isUnfoldedInnerScreen) 0.18f else 0.27f
+        val petWidth = (screenW * widthRatio).toInt().coerceAtLeast(180)
+        val petHeight = (petWidth * 9 / 16).coerceAtLeast(101)
+        return petWidth to petHeight
+    }
+
     fun applyScale(sizeDp: Int) {
         sizePx = (sizeDp * density).toInt().coerceAtLeast(64)
         heightPx = (sizePx * 9 / 16).coerceAtLeast(36)
@@ -138,23 +161,32 @@ class Pet(
         push()
     }
 
-    /** 摺疊機展開/收合或旋轉螢幕時呼叫：鎖定 16:9 不變形，並把跑出螢幕外的角色拉回來 */
+    /** 摺疊機展開/收合或旋轉螢幕時呼叫：依內外屏狀態重算 16:9 尺寸，並按比例把角色拉回可視範圍 */
     fun onScreenChanged(scaleOnFold: Boolean = true) {
         val dm = context.resources.displayMetrics
-        val screenW = dm.widthPixels.toDouble()
-        val screenH = dm.heightPixels.toDouble()
+        val newW = dm.widthPixels.toDouble()
+        val newH = dm.heightPixels.toDouble()
+        val oldW = if (lastScreenW > 0.0) lastScreenW else newW
+        val oldH = if (lastScreenH > 0.0) lastScreenH else newH
 
-        val targetSizeDp = if (scaleOnFold && dm.widthPixels < 1200) {
-            (spec.size * 0.8).toInt().coerceAtLeast(80)
+        if (scaleOnFold) {
+            val (newPetW, newPetH) = calculatePetSize(dm.widthPixels)
+            sizePx = newPetW
+            heightPx = newPetH
         } else {
-            spec.size
+            sizePx = (spec.size * density).toInt().coerceAtLeast(64)
+            heightPx = (sizePx * 9 / 16).coerceAtLeast(36)
         }
-        sizePx = (targetSizeDp * density).toInt().coerceAtLeast(64)
-        heightPx = (sizePx * 9 / 16).coerceAtLeast(36)
         canvasView.updateLayoutSize(sizePx, heightPx)
 
-        x = x.coerceIn(0.0, (screenW - sizePx).coerceAtLeast(0.0))
-        y = y.coerceIn(0.0, (screenH - heightPx).coerceAtLeast(0.0))
+        // 按比例映射位置，避免收合外屏時角色掉出畫面外或擠在一起
+        val ratioX = (x / oldW).coerceIn(0.0, 1.0)
+        val ratioY = (y / oldH).coerceIn(0.0, 1.0)
+        x = (ratioX * newW).coerceIn(0.0, (newW - sizePx).coerceAtLeast(0.0))
+        y = (ratioY * newH).coerceIn(0.0, (newH - heightPx).coerceAtLeast(0.0))
+
+        lastScreenW = newW
+        lastScreenH = newH
         hideNowPx = 0.0
         hideTargetPx = 0.0
         snapEdge = 0
@@ -235,7 +267,7 @@ class Pet(
         y = y.coerceIn(b.minY, b.maxY)
     }
 
-    // ---------------------------------------------------------------- 贴边躲藏
+    // ---------------------------------------------------------------- 貼邊躲藏
 
     private fun hideAmountPx(): Double = sizePx * HIDE_RATIO
 
@@ -286,7 +318,7 @@ class Pet(
         canvasView.invalidate()
     }
 
-    // ---------------------------------------------------------------- 动画播放
+    // ---------------------------------------------------------------- 動畫播放
 
     private fun isPlaying(): Boolean {
         val d = current ?: return false
@@ -308,7 +340,7 @@ class Pet(
                 val decoded = ImageDecoder.decodeDrawable(src)
                 if (decoded is AnimatedImageDrawable) d = decoded
             } catch (t: Throwable) {
-                Log.w(TAG, "解码失败 ${spec.id}/$slug: ${t.message}")
+                Log.w(TAG, "解碼失敗 ${spec.id}/$slug: ${t.message}")
             }
             canvasView.post {
                 if (token != loadToken) return@post
@@ -425,7 +457,7 @@ class Pet(
         }
     }
 
-    // ---------------------------------------------------------------- 触摸
+    // ---------------------------------------------------------------- 觸控
 
     private fun nowMs(): Double = SystemClock.uptimeMillis().toDouble()
 
@@ -457,7 +489,7 @@ class Pet(
         play(cfg.clicks.random()) { scheduleNext() }
     }
 
-    // ---------------------------------------------------------------- 每帧
+    // ---------------------------------------------------------------- 每幀
 
     fun tick(): Boolean {
         val now = SystemClock.uptimeMillis()
@@ -574,7 +606,7 @@ class Pet(
         canvasView.invalidate()
     }
 
-    // ---------------------------------------------------------------- 画布
+    // ---------------------------------------------------------------- 畫布
 
     inner class PetCanvas(ctx: Context) : View(ctx), Drawable.Callback {
         init {
